@@ -15,6 +15,11 @@
  */
 
 import type {
+  AnchorHTMLAttributes,
+  ReactNode,
+  MouseEvent as ReactMouseEvent,
+} from "react";
+import type {
   PluginBridgeErrorCode,
   PluginLauncherBounds,
   PluginLauncherRenderEnvironment,
@@ -50,6 +55,7 @@ export type {
  * Error codes:
  * - `WORKER_UNAVAILABLE` — plugin worker is not running
  * - `CAPABILITY_DENIED` — plugin lacks the required capability
+ * - `INVOCATION_SCOPE_DENIED` — plugin call escaped the invocation company scope
  * - `WORKER_ERROR` — worker returned an error from its handler
  * - `TIMEOUT` — worker did not respond within the configured timeout
  * - `UNKNOWN` — unexpected bridge-level failure
@@ -132,6 +138,83 @@ export interface PluginRenderEnvironmentContext
 }
 
 // ---------------------------------------------------------------------------
+// Host navigation
+// ---------------------------------------------------------------------------
+
+/**
+ * Options for host-managed Paperclip navigation from plugin UI.
+ */
+export interface HostNavigationOptions {
+  /** Replace the current history entry instead of pushing a new one. */
+  replace?: boolean;
+  /** Optional state forwarded to the host router. */
+  state?: unknown;
+}
+
+/**
+ * Options for `useHostNavigation().linkProps()`.
+ */
+export interface HostNavigationLinkOptions extends HostNavigationOptions {
+  /** Standard anchor target. Non-`_self` targets are not intercepted. */
+  target?: AnchorHTMLAttributes<HTMLAnchorElement>["target"];
+  /** Standard anchor rel attribute. */
+  rel?: AnchorHTMLAttributes<HTMLAnchorElement>["rel"];
+}
+
+/**
+ * Anchor props returned by `useHostNavigation().linkProps()`.
+ *
+ * The `href` is always real so browser affordances such as copy-link,
+ * modifier-click, middle-click, and open-in-new-tab continue to work.
+ */
+export interface HostNavigationLinkProps
+  extends Pick<AnchorHTMLAttributes<HTMLAnchorElement>, "href" | "target" | "rel"> {
+  onClick: (event: ReactMouseEvent<HTMLAnchorElement>) => void;
+}
+
+/**
+ * Snapshot of the host router location, exposed to plugin UI through
+ * `useHostLocation()`. Mirrors the relevant subset of `Location` from
+ * `react-router-dom` so plugins can react to URL changes without importing
+ * router internals.
+ *
+ * @see PLUGIN_SPEC.md §19 — UI Extension Model
+ */
+export interface HostLocation {
+  /** Current pathname, e.g. `/PAP/wiki`. */
+  pathname: string;
+  /** Current search string, e.g. `?tab=config` (includes the leading `?`). */
+  search: string;
+  /** Current hash, e.g. `#document-plan` (includes the leading `#`). */
+  hash: string;
+  /** Optional state forwarded by the host router for same-tab SPA navigation. */
+  state?: unknown;
+}
+
+/**
+ * Host-managed navigation helpers for plugin UI.
+ */
+export interface HostNavigation {
+  /**
+   * Resolve a Paperclip-internal path using the active company prefix.
+   *
+   * For example, in company `PAP`, `resolveHref("/wiki")` returns
+   * `"/PAP/wiki"`, while `resolveHref("/PAP/wiki")` stays unchanged.
+   */
+  resolveHref(to: string): string;
+  /** Navigate through the host router without reloading the document. */
+  navigate(to: string, options?: HostNavigationOptions): void;
+  /**
+   * Build anchor props for host-managed links.
+   *
+   * Plain left-clicks are routed through the host SPA router. Browser-native
+   * link gestures are left alone because the returned props include a real
+   * `href`.
+   */
+  linkProps(to: string, options?: HostNavigationLinkOptions): HostNavigationLinkProps;
+}
+
+// ---------------------------------------------------------------------------
 // Slot component prop interfaces
 // ---------------------------------------------------------------------------
 
@@ -145,6 +228,18 @@ export interface PluginRenderEnvironmentContext
  */
 export interface PluginPageProps {
   /** The current host context. */
+  context: PluginHostContext;
+}
+
+/**
+ * Props passed to a plugin company settings page component.
+ *
+ * A company settings page is mounted at
+ * `/:companyPrefix/company/settings/:routePath` and always receives the active
+ * company id and prefix when available.
+ */
+export interface PluginCompanySettingsPageProps {
+  /** The current host context, including company id and prefix. */
   context: PluginHostContext;
 }
 
@@ -176,6 +271,247 @@ export interface PluginDetailTabProps {
   };
 }
 
+/** A single installed contribution replaces the organization menu. The host
+ * reserves the trigger while loading and uses its built-in menu when absent,
+ * ambiguous, or on render failure.
+ * These values/callbacks are presentation context, never authorization. */
+export interface PluginOrganizationSwitcherProps {
+  organizationSwitcher: {
+    /** Host-local company branding, not an external account/organization label.
+     * Plugins resolve external organization identity at their owning service. */
+    currentCompany: { name: string; logoUrl: string | null } | null;
+    collapsed: boolean;
+    open: boolean;
+    onOpenChange(open: boolean): void;
+    /** Close mobile navigation before leaving the current organization. */
+    onNavigate(): void;
+    /** Host-owned logout preserves its session/cache invalidation behavior. */
+    onSignOut(): void;
+    signingOut: boolean;
+    /** Render the resolved name inside a width-constrained trigger button.
+     * The host handles overflow, hover, keyboard focus, and menu resets. */
+    renderTriggerLabel?(name: string): ReactNode;
+    renderIcon(name: string, logoUrl: string | null, inMenu: boolean): ReactNode;
+  };
+}
+
+/**
+ * Props passed to a plugin action rendered in the Organization Members page
+ * header (e.g., an external workspace invitation action).
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginCompanyMembersHeaderActionProps {
+  context: PluginHostContext;
+}
+
+/**
+ * Props passed to a plugin icon/action rendered in the sidebar footer beside
+ * the account menu trigger (e.g., a feedback or channel launcher).
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginSidebarFooterActionProps {
+  context: PluginHostContext;
+  sidebarFooterAction: {
+    variant: "sidebar" | "production";
+  };
+}
+
+/**
+ * Props passed to a plugin menu action rendered inside the sidebar account
+ * popover menu (e.g., an external workspace invitation link).
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginSidebarAccountMenuActionProps {
+  context: PluginHostContext;
+  sidebarAccountMenuAction: {
+    variant: "compact" | "production";
+    onNavigate(): void;
+  };
+}
+
+/**
+ * Props passed to a plugin metadata element rendered inside the sidebar
+ * account popover header beneath the user's name and email (e.g., a build
+ * or deployment badge).
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginSidebarAccountMenuHeaderMetaProps {
+  context: PluginHostContext;
+  sidebarAccountMenuHeaderMeta: {
+    menuOpen: boolean;
+  };
+}
+
+/**
+ * Props passed to a plugin component that provides a chat channel setup flow
+ * inside the chat endpoint setup wizard.
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginChatSetupMethodProps {
+  /** The current host context. */
+  context: PluginHostContext;
+  /** Generic channel setup state and callbacks provided by the host wizard. */
+  chatSetupMethod: {
+    /** Chat channel identifier (e.g. `"slack"`). */
+    channel: string;
+    /** Setup method requested by the host (e.g. `"managed"`). */
+    method: string;
+    /** Active company ID for the chat endpoint, if any. */
+    companyId: string | null;
+    /** Chat endpoint currently being configured. */
+    endpoint: {
+      id: string;
+      companyId: string;
+      provider: string;
+      status: string;
+      assignedAgentId: string;
+      assignedAgentName: string;
+      setup?: Record<string, unknown>;
+    };
+    /** Optional assigned agent display metadata. */
+    agent?: {
+      id?: string;
+      name?: string;
+      avatarUrl?: string | null;
+    } | null;
+    /** Whether continuing setup is currently disabled by host validation. */
+    disabled: boolean;
+    /** Whether the setup step may auto-start initial authorization when eligible. */
+    autoStart?: boolean;
+    /** Whether this flow is reconnecting an existing endpoint. */
+    reconnect?: boolean;
+    /** Persist any pending host-side setup details before provisioning. */
+    saveDetails(): Promise<void>;
+    /** Notify the host with an updated chat endpoint snapshot. */
+    onSaved(endpoint: unknown): void;
+    /** Report whether an asynchronous setup operation is in progress. */
+    onBusy(busy: boolean): void;
+    /** Exit setup after saving progress. */
+    onSaveExit(): void;
+    /** Optional callback invoked when the channel connection finishes. */
+    onConnected?: () => void;
+    /** Optional callback invoked to navigate back in the setup flow. */
+    onBack?: () => void;
+  };
+}
+
+/**
+ * Props passed to a plugin banner component rendered inside an onboarding wizard step.
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginOnboardingStepBannerProps {
+  /** The current host context. */
+  context: PluginHostContext;
+  /** Generic onboarding step state and dismiss callback provided by the host wizard. */
+  onboardingStepBanner: {
+    /** Current onboarding wizard step identifier. */
+    step: number;
+    /** Active company ID created during onboarding, if any. */
+    companyId: string | null;
+    /** Whether the host viewport is currently in mobile layout. */
+    isMobile: boolean;
+    /** Whether the user has already picked a model source on the current step. */
+    hasSelectedSource: boolean;
+    /** Whether a provisional setup agent has been created for this onboarding flow. */
+    hasSetupAgent: boolean;
+    /** Whether the agent has already been created in this onboarding flow. */
+    hasCreatedAgent: boolean;
+    /** Whether the banner has been dismissed for the current company. */
+    dismissed: boolean;
+    /** Notify the host when the user dismisses the banner. */
+    onDismiss(): void;
+    /**
+     * Optional callback for the plugin banner to report whether it is actively
+     * presenting a handoff/blocking state for the current onboarding step.
+     */
+    onActiveChange?: (active: boolean) => void;
+  };
+}
+
+/**
+ * Trial-blocked banner payload passed inside the `trialBlockedBanner` UI slot.
+ */
+export interface PluginTrialBlockedBannerProps {
+  companyId: string;
+  reason: "exhausted" | "work_requires_model" | string;
+  canMigrate: boolean;
+  onConnectModel: () => void;
+  className?: string;
+}
+
+/**
+ * Props passed to a plugin component registered for the `trialBlockedBanner` UI slot.
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginTrialBlockedBannerSlotProps {
+  /** The current host context. */
+  context: PluginHostContext;
+  /** Generic trial-blocked banner state and callback provided by the host. */
+  trialBlockedBanner: PluginTrialBlockedBannerProps;
+}
+
+/**
+ * Trial gate overlay payload passed inside the `trialGateOverlay` UI slot.
+ */
+export interface PluginTrialGateOverlayProps {
+  companyId: string | null;
+  open: boolean;
+  reason: "exhausted" | "work_requires_model" | string | null;
+  canMigrate: boolean;
+  onClose: () => void;
+  /**
+   * Optional callback invoked before a migration request starts so the host
+   * holds the overlay open across racing status updates until the user closes
+   * the confirmation screen.
+   */
+  onMigrationStart?: () => void;
+  onMigrated: () => void;
+}
+
+/**
+ * Props passed to a plugin component registered for the `trialGateOverlay` UI slot.
+ *
+ * Host context is presentation context, never authorization.
+ */
+export interface PluginTrialGateOverlaySlotProps {
+  /** The current host context. */
+  context: PluginHostContext;
+  /** Generic trial gate overlay state and callbacks provided by the host. */
+  trialGateOverlay: PluginTrialGateOverlayProps;
+}
+
+/**
+ * Mapping of typed UI extension slot names to their React component prop shapes.
+ */
+export interface PluginSlotComponentPropsMap {
+  page: PluginPageProps;
+  companySettingsPage: PluginCompanySettingsPageProps;
+  dashboardWidget: PluginWidgetProps;
+  detailTab: PluginDetailTabProps;
+  sidebar: PluginSidebarProps;
+  routeSidebar: PluginRouteSidebarProps;
+  projectSidebarItem: PluginProjectSidebarItemProps;
+  organizationSwitcher: PluginOrganizationSwitcherProps;
+  companyMembersHeaderAction: PluginCompanyMembersHeaderActionProps;
+  sidebarFooterAction: PluginSidebarFooterActionProps;
+  sidebarAccountMenuAction: PluginSidebarAccountMenuActionProps;
+  sidebarAccountMenuHeaderMeta: PluginSidebarAccountMenuHeaderMetaProps;
+  chatSetupMethod: PluginChatSetupMethodProps;
+  onboardingStepBanner: PluginOnboardingStepBannerProps;
+  trialBlockedBanner: PluginTrialBlockedBannerSlotProps;
+  trialGateOverlay: PluginTrialGateOverlaySlotProps;
+  commentAnnotation: PluginCommentAnnotationProps;
+  commentContextMenuItem: PluginCommentContextMenuItemProps;
+  settingsPage: PluginSettingsPageProps;
+}
+
 /**
  * Props passed to a plugin sidebar component.
  *
@@ -184,6 +520,19 @@ export interface PluginDetailTabProps {
  * @see PLUGIN_SPEC.md §19.5 — Sidebar Entries
  */
 export interface PluginSidebarProps {
+  /** The current host context. */
+  context: PluginHostContext;
+}
+
+/**
+ * Props passed to a plugin route sidebar component.
+ *
+ * A route sidebar replaces the normal company sidebar while the user is on a
+ * matching plugin page route declared with the same `routePath`.
+ *
+ * @see PLUGIN_SPEC.md §19.5 — Sidebar Entries
+ */
+export interface PluginRouteSidebarProps {
   /** The current host context. */
   context: PluginHostContext;
 }

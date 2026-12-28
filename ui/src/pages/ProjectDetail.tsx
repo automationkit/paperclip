@@ -1,217 +1,65 @@
+import { uiStyle } from "@/lib/ui-refresh";
+import { useShowAgentCreatedTasks } from "../hooks/useShowAgentCreatedTasks";
+import { usePageContentReady } from "../hooks/usePageContentReady";
+import { configurationWarningMessages } from "../lib/configuration-warnings";
 import { useCallback, useEffect, useMemo, useState, useRef } from "react";
 import { Link, useParams, useNavigate, useLocation, Navigate } from "@/lib/router";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { PROJECT_COLORS, isUuidLike, type BudgetPolicySummary } from "@paperclipai/shared";
+import { ArrowLeft, FolderGit2, Gauge, Layers, Settings, SlidersHorizontal, Wrench } from "lucide-react";
+import { isUuidLike, type BudgetPolicySummary, type Project } from "@paperclipai/shared";
 import { budgetsApi } from "../api/budgets";
-import { executionWorkspacesApi } from "../api/execution-workspaces";
-import { instanceSettingsApi } from "../api/instanceSettings";
 import { projectsApi } from "../api/projects";
 import { issuesApi } from "../api/issues";
-import { agentsApi } from "../api/agents";
-import { heartbeatsApi } from "../api/heartbeats";
 import { assetsApi } from "../api/assets";
+import { describeError } from "../api/errors";
 import { usePanel } from "../context/PanelContext";
 import { useCompany } from "../context/CompanyContext";
 import { useToastActions } from "../context/ToastContext";
 import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
+import { canFetchProjectDetail, projectDetailQueryOptions } from "@/lib/project-detail-query";
 import { ProjectProperties, type ProjectConfigFieldKey, type ProjectFieldSaveState } from "../components/ProjectProperties";
 import { InlineEditor } from "../components/InlineEditor";
-import { StatusBadge } from "../components/StatusBadge";
+import { ProjectIconColorPicker } from "../components/ProjectIconColorPicker";
 import { BudgetPolicyCard } from "../components/BudgetPolicyCard";
-import { IssuesList } from "../components/IssuesList";
+import { ProjectIssuesList, ProjectPluginOperationsList } from "../components/ProjectTaskCollections";
 import { PageSkeleton } from "../components/PageSkeleton";
-import { PageTabBar } from "../components/PageTabBar";
+import { QueryErrorState, useQueryView } from "../components/QueryView";
 import { ProjectWorkspacesContent } from "../components/ProjectWorkspacesContent";
-import { buildProjectWorkspaceSummaries } from "../lib/project-workspaces-tab";
+import { MembershipAction } from "../components/MembershipAction";
+import { useCoordinatorWorkspaceEnabled } from "../hooks/useCoordinatorWorkspaceEnabled";
+import { StarToggle } from "../components/StarToggle";
 import { projectRouteRef } from "../lib/utils";
+import { createProjectResponseOrder, syncProjectRouteAfterRename } from "./project-detail/project-route";
+import { projectIssuesQueryOptions, projectWorkspaceIssuesQueryOptions } from "./project-detail/project-issues-query";
+import {
+  isProjectPluginTab,
+  isProjectSettingsView,
+  projectDetailHref,
+  projectSettingsViewLabel,
+  resolveProjectDetailView,
+  type ProjectPluginTab,
+  type ProjectSettingsSection,
+} from "./project-detail/project-settings-navigation";
+import { useProjectWorkspacesVisibility } from "./project-detail/useProjectWorkspacesVisibility";
 import { Button } from "@/components/ui/button";
-import { Tabs } from "@/components/ui/tabs";
+import { cn } from "@/lib/utils";
 import { PluginLauncherOutlet } from "@/plugins/launchers";
 import { PluginSlotMount, PluginSlotOutlet, usePluginSlots } from "@/plugins/slots";
+import {
+  isStarred,
+  resourceMembershipState,
+  useResourceMembershipMutation,
+  useResourceMemberships,
+} from "../hooks/useResourceMemberships";
 
-/* ── Top-level tab types ── */
-
-type ProjectBaseTab = "overview" | "list" | "workspaces" | "configuration" | "budget";
-type ProjectPluginTab = `plugin:${string}`;
-type ProjectTab = ProjectBaseTab | ProjectPluginTab;
-
-function isProjectPluginTab(value: string | null): value is ProjectPluginTab {
-  return typeof value === "string" && value.startsWith("plugin:");
-}
-
-function resolveProjectTab(pathname: string, projectId: string): ProjectTab | null {
-  const segments = pathname.split("/").filter(Boolean);
-  const projectsIdx = segments.indexOf("projects");
-  if (projectsIdx === -1 || segments[projectsIdx + 1] !== projectId) return null;
-  const tab = segments[projectsIdx + 2];
-  if (tab === "overview") return "overview";
-  if (tab === "configuration") return "configuration";
-  if (tab === "budget") return "budget";
-  if (tab === "issues") return "list";
-  if (tab === "workspaces") return "workspaces";
-  return null;
-}
-
-/* ── Overview tab content ── */
-
-function OverviewContent({
-  project,
-  onUpdate,
-  imageUploadHandler,
-}: {
-  project: { description: string | null; status: string; targetDate: string | null };
-  onUpdate: (data: Record<string, unknown>) => void;
-  imageUploadHandler?: (file: File) => Promise<string>;
-}) {
-  return (
-    <div className="space-y-6">
-      <InlineEditor
-        value={project.description ?? ""}
-        onSave={(description) => onUpdate({ description })}
-        nullable
-        as="p"
-        className="text-sm text-muted-foreground"
-        placeholder="Add a description..."
-        multiline
-        imageUploadHandler={imageUploadHandler}
-      />
-
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-sm">
-        <div>
-          <span className="text-muted-foreground">Status</span>
-          <div className="mt-1">
-            <StatusBadge status={project.status} />
-          </div>
-        </div>
-        {project.targetDate && (
-          <div>
-            <span className="text-muted-foreground">Target Date</span>
-            <p>{project.targetDate}</p>
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
-
-/* ── Color picker popover ── */
-
-function ColorPicker({
-  currentColor,
-  onSelect,
-}: {
-  currentColor: string;
-  onSelect: (color: string) => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const ref = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    function handleClick(e: MouseEvent) {
-      if (ref.current && !ref.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    }
-    document.addEventListener("mousedown", handleClick);
-    return () => document.removeEventListener("mousedown", handleClick);
-  }, [open]);
-
-  return (
-    <div className="relative" ref={ref}>
-      <button
-        onClick={() => setOpen(!open)}
-        className="shrink-0 h-5 w-5 rounded-md cursor-pointer hover:ring-2 hover:ring-foreground/20 transition-[box-shadow]"
-        style={{ backgroundColor: currentColor }}
-        aria-label="Change project color"
-      />
-      {open && (
-        <div className="absolute top-full left-0 mt-2 p-2 bg-popover border border-border rounded-lg shadow-lg z-50 w-max">
-          <div className="grid grid-cols-5 gap-1.5">
-            {PROJECT_COLORS.map((color) => (
-              <button
-                key={color}
-                onClick={() => {
-                  onSelect(color);
-                  setOpen(false);
-                }}
-                className={`h-6 w-6 rounded-md cursor-pointer transition-[transform,box-shadow] duration-150 hover:scale-110 ${
-                  color === currentColor
-                    ? "ring-2 ring-foreground ring-offset-1 ring-offset-background"
-                    : "hover:ring-2 hover:ring-foreground/30"
-                }`}
-                style={{ backgroundColor: color }}
-                aria-label={`Select color ${color}`}
-              />
-            ))}
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-/* ── List (issues) tab content ── */
-
-function ProjectIssuesList({ projectId, companyId }: { projectId: string; companyId: string }) {
-  const queryClient = useQueryClient();
-
-  const { data: agents } = useQuery({
-    queryKey: queryKeys.agents.list(companyId),
-    queryFn: () => agentsApi.list(companyId),
-    enabled: !!companyId,
-  });
-
-  const { data: liveRuns } = useQuery({
-    queryKey: queryKeys.liveRuns(companyId),
-    queryFn: () => heartbeatsApi.liveRunsForCompany(companyId),
-    enabled: !!companyId,
-    refetchInterval: 5000,
-  });
-  const { data: projects } = useQuery({
-    queryKey: queryKeys.projects.list(companyId),
-    queryFn: () => projectsApi.list(companyId),
-    enabled: !!companyId,
-  });
-
-  const liveIssueIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const run of liveRuns ?? []) {
-      if (run.issueId) ids.add(run.issueId);
-    }
-    return ids;
-  }, [liveRuns]);
-
-  const { data: issues, isLoading, error } = useQuery({
-    queryKey: queryKeys.issues.listByProject(companyId, projectId),
-    queryFn: () => issuesApi.list(companyId, { projectId }),
-    enabled: !!companyId,
-  });
-
-  const updateIssue = useMutation({
-    mutationFn: ({ id, data }: { id: string; data: Record<string, unknown> }) =>
-      issuesApi.update(id, data),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: queryKeys.issues.listByProject(companyId, projectId) });
-      queryClient.invalidateQueries({ queryKey: queryKeys.issues.list(companyId) });
-    },
-  });
-
-  return (
-    <IssuesList
-      issues={issues ?? []}
-      isLoading={isLoading}
-      error={error as Error | null}
-      agents={agents}
-      projects={projects}
-      liveIssueIds={liveIssueIds}
-      projectId={projectId}
-      viewStateKey="paperclip:project-issues-view"
-      onUpdateIssue={(id, data) => updateIssue.mutate({ id, data })}
-    />
-  );
-}
+const SETTINGS_SECTION_ICONS: Record<ProjectSettingsSection, typeof SlidersHorizontal> = {
+  general: SlidersHorizontal,
+  repositories: Layers,
+  workspaces: FolderGit2,
+  budget: Gauge,
+  "plugin-operations": Wrench,
+};
 
 /* ── Main project page ── */
 
@@ -222,6 +70,8 @@ export function ProjectDetail() {
     filter?: string;
   }>();
   const { companies, selectedCompanyId, setSelectedCompanyId } = useCompany();
+  const workspace = useCoordinatorWorkspaceEnabled();
+  const classicWorkspace = workspace.loaded && !workspace.enabled;
   const { closePanel } = usePanel();
   const { setBreadcrumbs } = useBreadcrumbs();
   const { pushToast } = useToastActions();
@@ -229,6 +79,7 @@ export function ProjectDetail() {
   const navigate = useNavigate();
   const location = useLocation();
   const [fieldSaveStates, setFieldSaveStates] = useState<Partial<Record<ProjectConfigFieldKey, ProjectFieldSaveState>>>({});
+  const [dismissedLeftProjectIds, setDismissedLeftProjectIds] = useState<Set<string>>(() => new Set());
   const fieldSaveRequestIds = useRef<Partial<Record<ProjectConfigFieldKey, number>>>({});
   const fieldSaveTimers = useRef<Partial<Record<ProjectConfigFieldKey, ReturnType<typeof setTimeout>>>>({});
   const routeProjectRef = projectId ?? "";
@@ -238,26 +89,28 @@ export function ProjectDetail() {
     return companies.find((company) => company.issuePrefix.toUpperCase() === requestedPrefix)?.id ?? null;
   }, [companies, companyPrefix]);
   const lookupCompanyId = routeCompanyId ?? selectedCompanyId ?? undefined;
-  const canFetchProject = routeProjectRef.length > 0 && (isUuidLike(routeProjectRef) || Boolean(lookupCompanyId));
-  const activeRouteTab = routeProjectRef ? resolveProjectTab(location.pathname, routeProjectRef) : null;
-  const pluginTabFromSearch = useMemo(() => {
-    const tab = new URLSearchParams(location.search).get("tab");
-    return isProjectPluginTab(tab) ? tab : null;
-  }, [location.search]);
-  const activeTab = activeRouteTab ?? pluginTabFromSearch;
+  const canFetchProject = canFetchProjectDetail(routeProjectRef, lookupCompanyId);
+  const resolvedView = routeProjectRef
+    ? resolveProjectDetailView(location.pathname, location.search, routeProjectRef)
+    : null;
+  const activeView = resolvedView ?? "tasks";
+  const pluginTabFromSearch = isProjectPluginTab(activeView) ? activeView : null;
+  const isSettingsView = isProjectSettingsView(activeView);
 
-  const { data: project, isLoading, error } = useQuery({
-    queryKey: [...queryKeys.projects.detail(routeProjectRef), lookupCompanyId ?? null],
-    queryFn: () => projectsApi.get(routeProjectRef, lookupCompanyId),
-    enabled: canFetchProject,
-  });
+  const projectQuery = useQuery(
+    projectDetailQueryOptions(queryClient, routeProjectRef, lookupCompanyId),
+  );
+  const { data: project, isLoading, error } = projectQuery;
+  const projectView = useQueryView(projectQuery);
   const canonicalProjectRef = project ? projectRouteRef(project) : routeProjectRef;
   const projectLookupRef = project?.id ?? routeProjectRef;
-  const resolvedCompanyId = project?.companyId ?? selectedCompanyId;
-  const experimentalSettingsQuery = useQuery({
-    queryKey: queryKeys.instance.experimentalSettings,
-    queryFn: () => instanceSettingsApi.getExperimental(),
-  });
+  const resolvedCompanyId = project?.companyId ?? routeCompanyId ?? selectedCompanyId;
+  const showAgentCreatedTasks = useShowAgentCreatedTasks(resolvedCompanyId ?? null, "paperclip:project-issues-view");
+  const membershipsQuery = useResourceMemberships(resolvedCompanyId);
+  const membershipMutation = useResourceMembershipMutation(resolvedCompanyId);
+  const projectMembershipState = project?.id
+    ? resourceMembershipState(membershipsQuery.data, "project", project.id)
+    : "joined";
   const {
     slots: pluginDetailSlots,
     isLoading: pluginDetailSlotsLoading,
@@ -265,7 +118,7 @@ export function ProjectDetail() {
     slotTypes: ["detailTab"],
     entityType: "project",
     companyId: resolvedCompanyId,
-    enabled: !!resolvedCompanyId,
+    enabled: Boolean(resolvedCompanyId && isProjectPluginTab(activeView)),
   });
   const pluginTabItems = useMemo(
     () => pluginDetailSlots.map((slot) => ({
@@ -275,58 +128,86 @@ export function ProjectDetail() {
     })),
     [pluginDetailSlots],
   );
-  const activePluginTab = pluginTabItems.find((item) => item.value === activeTab) ?? null;
-  const isolatedWorkspacesEnabled = experimentalSettingsQuery.data?.enableIsolatedWorkspaces === true;
-  const workspaceTabProjectId = project?.id ?? null;
-  const { data: workspaceTabIssues = [], isLoading: isWorkspaceTabIssuesLoading, error: workspaceTabIssuesError } = useQuery({
-    queryKey: workspaceTabProjectId && resolvedCompanyId
-      ? queryKeys.issues.listByProject(resolvedCompanyId, workspaceTabProjectId)
-      : ["issues", "__workspace-tab__", "disabled"],
-    queryFn: () => issuesApi.list(resolvedCompanyId!, { projectId: workspaceTabProjectId! }),
-    enabled: Boolean(resolvedCompanyId && workspaceTabProjectId && isolatedWorkspacesEnabled),
+  const activePluginTab = pluginTabItems.find((item) => item.value === activeView) ?? null;
+  // The slots query is disabled until the project's company resolves, and a
+  // disabled query reports isLoading=false — so "not loading" alone cannot
+  // distinguish "contribution unavailable" from "not asked yet" on cold loads.
+  const pluginTabDecisionLoaded = Boolean(resolvedCompanyId) && !pluginDetailSlotsLoading;
+  const resolvedProjectId = project?.id ?? (isUuidLike(routeProjectRef) ? routeProjectRef : null);
+  const projectIssuesQuery = useQuery({
+    ...projectIssuesQueryOptions(resolvedCompanyId, resolvedProjectId, showAgentCreatedTasks),
+    queryFn: async ({ signal }) => {
+      const issues = await issuesApi.listAll(resolvedCompanyId!, { projectId: resolvedProjectId!, includeRoutineExecutions: true, includeAgentCreatedTasks: showAgentCreatedTasks }, { signal });
+      if (showAgentCreatedTasks) queryClient.setQueryData(projectWorkspaceIssuesQueryOptions(resolvedCompanyId, resolvedProjectId).queryKey, issues, { updatedAt: Date.now() });
+      return issues;
+    },
+    enabled: Boolean(activeView === "tasks" && resolvedCompanyId && resolvedProjectId),
   });
+  const projectIssuesView = useQueryView(projectIssuesQuery);
+  const managedPluginOriginPrefix = project?.managedByPlugin ? `plugin:${project.managedByPlugin.pluginKey}` : "__none__";
+  const pluginOperationsIssuesQuery = useQuery({
+    queryKey: queryKeys.issues.listPluginOperationsByProject(
+      resolvedCompanyId ?? "__none__",
+      resolvedProjectId ?? "__none__",
+      managedPluginOriginPrefix,
+    ),
+    queryFn: () => issuesApi.list(resolvedCompanyId!, { projectId: resolvedProjectId!, originKindPrefix: managedPluginOriginPrefix }),
+    enabled: Boolean(activeView === "plugin-operations" && resolvedCompanyId && resolvedProjectId && project?.managedByPlugin),
+  });
+  const pluginOperationsView = useQueryView(pluginOperationsIssuesQuery);
   const {
-    data: workspaceTabExecutionWorkspaces = [],
-    isLoading: isWorkspaceTabExecutionWorkspacesLoading,
-    error: workspaceTabExecutionWorkspacesError,
-  } = useQuery({
-    queryKey: workspaceTabProjectId && resolvedCompanyId
-      ? queryKeys.executionWorkspaces.list(resolvedCompanyId, { projectId: workspaceTabProjectId })
-      : ["execution-workspaces", "__workspace-tab__", "disabled"],
-    queryFn: () => executionWorkspacesApi.list(resolvedCompanyId!, { projectId: workspaceTabProjectId! }),
-    enabled: Boolean(resolvedCompanyId && workspaceTabProjectId && isolatedWorkspacesEnabled),
+    showWorkspaces: showWorkspacesTab,
+    decisionLoaded: workspaceTabDecisionLoaded,
+    workspaceSummaries,
+    failure: workspaceTabFailure,
+  } = useProjectWorkspacesVisibility({
+    project,
+    companyId: resolvedCompanyId,
+    projectId: resolvedProjectId,
+    mode: "full",
+    enabled: activeView === "workspaces",
   });
-  const workspaceSummaries = useMemo(() => {
-    if (!project || !isolatedWorkspacesEnabled) return [];
-    return buildProjectWorkspaceSummaries({
-      project,
-      issues: workspaceTabIssues,
-      executionWorkspaces: workspaceTabExecutionWorkspaces,
-    });
-  }, [project, isolatedWorkspacesEnabled, workspaceTabIssues, workspaceTabExecutionWorkspaces]);
-  const showWorkspacesTab = isolatedWorkspacesEnabled && workspaceSummaries.length > 0;
-  const workspaceTabDecisionLoaded =
-    experimentalSettingsQuery.isFetched &&
-    (!isolatedWorkspacesEnabled || (!isWorkspaceTabIssuesLoading && !isWorkspaceTabExecutionWorkspacesLoading));
-  const workspaceTabError = (workspaceTabIssuesError ?? workspaceTabExecutionWorkspacesError) as Error | null;
 
   useEffect(() => {
     if (!project?.companyId || project.companyId === selectedCompanyId) return;
     setSelectedCompanyId(project.companyId, { source: "route_sync" });
   }, [project?.companyId, selectedCompanyId, setSelectedCompanyId]);
 
-  const invalidateProject = () => {
-    queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(routeProjectRef) });
+  const [projectResponseOrder] = useState(createProjectResponseOrder);
+  // Save callbacks can outlive the render that started them; read the live route.
+  const liveRouteRef = useRef({ routeProjectRef, lookupCompanyId, pathname: location.pathname, search: location.search });
+  liveRouteRef.current = { routeProjectRef, lookupCompanyId, pathname: location.pathname, search: location.search };
+
+  const invalidateProject = (updated?: Project | null) => {
+    const route = liveRouteRef.current;
+    // An older save response arriving after a newer one must not move the URL back or
+    // refetch a route ref the newer rename replaced; the newer response handled both.
+    const isLatestSave = !updated || projectResponseOrder.accept(updated.updatedAt);
+    // A rename changes the name-derived URL key, so the old route ref would 404 on refetch.
+    const redirected = updated && isLatestSave
+      ? syncProjectRouteAfterRename(queryClient, navigate, { ...route, updated })
+      : false;
+    if (!redirected && isLatestSave) {
+      queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(route.routeProjectRef) });
+    }
     queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(projectLookupRef) });
     if (resolvedCompanyId) {
-      queryClient.invalidateQueries({ queryKey: queryKeys.projects.list(resolvedCompanyId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.projects.all(resolvedCompanyId) });
     }
   };
 
   const updateProject = useMutation({
     mutationFn: (data: Record<string, unknown>) =>
       projectsApi.update(projectLookupRef, data, resolvedCompanyId ?? lookupCompanyId),
-    onSuccess: invalidateProject,
+    onSuccess: (updated, data) => {
+      const notice = configurationWarningMessages(updated);
+      if (notice) pushToast({ title: "Project saved", body: notice, tone: "warn" });
+      invalidateProject(updated);
+      if (data.visibility !== undefined) {
+        queryClient.invalidateQueries({ queryKey: ["issues"] });
+        queryClient.invalidateQueries({ queryKey: queryKeys.projects.accessMembers(updated?.id ?? projectLookupRef) });
+      }
+    },
   });
 
   const archiveProject = useMutation({
@@ -337,7 +218,7 @@ export function ProjectDetail() {
         resolvedCompanyId ?? lookupCompanyId,
       ),
     onSuccess: (updatedProject, archived) => {
-      invalidateProject();
+      invalidateProject(archived ? null : updatedProject);
       const name = updatedProject?.name ?? project?.name ?? "Project";
       if (archived) {
         pushToast({ title: `"${name}" has been archived`, tone: "success" });
@@ -356,64 +237,95 @@ export function ProjectDetail() {
 
   const uploadImage = useMutation({
     mutationFn: async (file: File) => {
-      if (!resolvedCompanyId) throw new Error("No company selected");
+      if (!resolvedCompanyId) throw new Error("No organization selected");
       return assetsApi.uploadImage(resolvedCompanyId, file, `projects/${projectLookupRef || "draft"}`);
     },
   });
 
-  const { data: budgetOverview } = useQuery({
-    queryKey: queryKeys.budgets.overview(resolvedCompanyId ?? "__none__"),
-    queryFn: () => budgetsApi.overview(resolvedCompanyId!),
-    enabled: !!resolvedCompanyId,
+  const budgetOverviewQuery = useQuery({
+    queryKey: [...queryKeys.budgets.overview(resolvedCompanyId ?? "__none__"), "project", project?.id ?? "__none__"],
+    queryFn: ({ signal }) => budgetsApi.overview(resolvedCompanyId!, { scopeType: "project", scopeId: project!.id, signal }),
+    enabled: Boolean(resolvedCompanyId && project?.id && activeView === "budget"),
+    staleTime: 30_000,
     refetchInterval: 30_000,
-    staleTime: 5_000,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: false,
   });
+  const { data: budgetOverview } = budgetOverviewQuery;
+  const budgetOverviewView = useQueryView(budgetOverviewQuery);
+
+  const isProjectPageContentReady = (() => {
+    if (!canFetchProject) return false;
+    if (projectView.kind === "error") return true;
+    if (isLoading || projectView.kind === "reconnecting" || !project) return false;
+    if (pluginTabFromSearch && !activePluginTab) return false;
+    if (activeView === "tasks") return projectIssuesView.kind !== "loading" && projectIssuesView.kind !== "reconnecting";
+    if (activeView === "plugin-operations") {
+      return !project.managedByPlugin || (pluginOperationsView.kind !== "loading" && pluginOperationsView.kind !== "reconnecting");
+    }
+    if (activeView === "workspaces") return workspaceTabDecisionLoaded && showWorkspacesTab;
+    if (activeView === "budget") return budgetOverviewView.kind !== "loading" && budgetOverviewView.kind !== "reconnecting";
+    return true;
+  })();
+  usePageContentReady(isProjectPageContentReady, null, { enabled: Boolean(routeProjectRef) });
+
+  const activeSettingsTitle = useMemo(() => {
+    if (!isSettingsView) return null;
+    if (activePluginTab) return activePluginTab.label;
+    if (isProjectPluginTab(activeView)) return "App";
+    return projectSettingsViewLabel(activeView);
+  }, [activePluginTab, activeView, isSettingsView]);
+
+  const ActiveSettingsIcon = useMemo(() => {
+    if (!isSettingsView) return null;
+    if (isProjectPluginTab(activeView)) return Wrench;
+    return SETTINGS_SECTION_ICONS[activeView] ?? SlidersHorizontal;
+  }, [activeView, isSettingsView]);
 
   useEffect(() => {
+    const projectLabel = project?.name ?? routeProjectRef ?? "Project";
+    if (isSettingsView && activeSettingsTitle) {
+      setBreadcrumbs([
+        { label: "Projects", href: "/projects" },
+        { label: projectLabel, href: projectDetailHref(canonicalProjectRef, "tasks") },
+        { label: activeSettingsTitle },
+      ]);
+      return;
+    }
     setBreadcrumbs([
       { label: "Projects", href: "/projects" },
-      { label: project?.name ?? routeProjectRef ?? "Project" },
+      { label: projectLabel },
     ]);
-  }, [setBreadcrumbs, project, routeProjectRef]);
+  }, [setBreadcrumbs, project, routeProjectRef, canonicalProjectRef, isSettingsView, activeSettingsTitle]);
 
   useEffect(() => {
     if (!project) return;
-    if (routeProjectRef === canonicalProjectRef) return;
-    if (isProjectPluginTab(activeTab)) {
-      navigate(`/projects/${canonicalProjectRef}?tab=${encodeURIComponent(activeTab)}`, { replace: true });
+    const isAliasRoute =
+      location.pathname.endsWith("/overview") ||
+      location.pathname.endsWith("/settings") ||
+      location.pathname.endsWith("/context");
+    if (routeProjectRef === canonicalProjectRef && !isAliasRoute) return;
+    if (activeView === "tasks" && filter) {
+      navigate(`/projects/${canonicalProjectRef}/issues/${filter}`, { replace: true });
       return;
     }
-    if (activeTab === "overview") {
-      navigate(`/projects/${canonicalProjectRef}/overview`, { replace: true });
-      return;
-    }
-    if (activeTab === "configuration") {
-      navigate(`/projects/${canonicalProjectRef}/configuration`, { replace: true });
-      return;
-    }
-    if (activeTab === "budget") {
-      navigate(`/projects/${canonicalProjectRef}/budget`, { replace: true });
-      return;
-    }
-    if (activeTab === "workspaces") {
-      navigate(`/projects/${canonicalProjectRef}/workspaces`, { replace: true });
-      return;
-    }
-    if (activeTab === "list") {
-      if (filter) {
-        navigate(`/projects/${canonicalProjectRef}/issues/${filter}`, { replace: true });
-        return;
-      }
-      navigate(`/projects/${canonicalProjectRef}/issues`, { replace: true });
-      return;
-    }
-    navigate(`/projects/${canonicalProjectRef}`, { replace: true });
-  }, [project, routeProjectRef, canonicalProjectRef, activeTab, filter, navigate]);
+    navigate(projectDetailHref(canonicalProjectRef, activeView), { replace: true });
+  }, [project, routeProjectRef, canonicalProjectRef, activeView, filter, navigate, location.pathname]);
 
   useEffect(() => {
     closePanel();
     return () => closePanel();
   }, [closePanel]);
+
+  useEffect(() => {
+    if (!project?.id || projectMembershipState !== "joined") return;
+    setDismissedLeftProjectIds((current) => {
+      if (!current.has(project.id)) return current;
+      const next = new Set(current);
+      next.delete(project.id);
+      return next;
+    });
+  }, [project?.id, projectMembershipState]);
 
   useEffect(() => {
     return () => {
@@ -445,8 +357,14 @@ export function ProjectDetail() {
     fieldSaveRequestIds.current[field] = requestId;
     setFieldState(field, "saving");
     try {
-      await projectsApi.update(projectLookupRef, data, resolvedCompanyId ?? lookupCompanyId);
-      invalidateProject();
+      const updated = await projectsApi.update(projectLookupRef, data, resolvedCompanyId ?? lookupCompanyId);
+      const notice = configurationWarningMessages(updated);
+      if (notice) pushToast({ title: "Project saved", body: notice, tone: "warn" });
+      invalidateProject(updated);
+      if (data.visibility !== undefined) {
+        queryClient.invalidateQueries({ queryKey: ["issues"] });
+        queryClient.invalidateQueries({ queryKey: queryKeys.projects.accessMembers(updated?.id ?? projectLookupRef) });
+      }
       if (fieldSaveRequestIds.current[field] !== requestId) return;
       setFieldState(field, "saved");
       scheduleFieldReset(field, 1800);
@@ -454,9 +372,10 @@ export function ProjectDetail() {
       if (fieldSaveRequestIds.current[field] !== requestId) return;
       setFieldState(field, "error");
       scheduleFieldReset(field, 3000);
-      throw error;
+      const { title, body } = describeError(error, { action: "save project" });
+      pushToast({ title, body, tone: "error" });
     }
-  }, [invalidateProject, lookupCompanyId, projectLookupRef, resolvedCompanyId, scheduleFieldReset, setFieldState]);
+  }, [invalidateProject, lookupCompanyId, projectLookupRef, pushToast, queryClient, resolvedCompanyId, scheduleFieldReset, setFieldState]);
 
   const projectBudgetSummary = useMemo(() => {
     const matched = budgetOverview?.policies.find(
@@ -472,6 +391,8 @@ export function ProjectDetail() {
       metric: "billed_cents",
       windowKind: "lifetime",
       amount: 0,
+      unpricedEventCount: 0, pendingRunCount: 0,
+      unpricedUsagePolicy: "block",
       observedAmount: 0,
       remainingAmount: 0,
       utilizationPercent: 0,
@@ -500,183 +421,256 @@ export function ProjectDetail() {
       queryClient.invalidateQueries({ queryKey: queryKeys.budgets.overview(resolvedCompanyId) });
       queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(routeProjectRef) });
       queryClient.invalidateQueries({ queryKey: queryKeys.projects.detail(projectLookupRef) });
-      queryClient.invalidateQueries({ queryKey: queryKeys.projects.list(resolvedCompanyId) });
+      queryClient.invalidateQueries({ queryKey: queryKeys.projects.all(resolvedCompanyId) });
       queryClient.invalidateQueries({ queryKey: queryKeys.dashboard(resolvedCompanyId) });
     },
   });
 
-  if (pluginTabFromSearch && !pluginDetailSlotsLoading && !activePluginTab) {
-    return <Navigate to={`/projects/${canonicalProjectRef}/issues`} replace />;
-  }
-
-  if (activeTab === "workspaces" && workspaceTabDecisionLoaded && !showWorkspacesTab) {
-    return <Navigate to={`/projects/${canonicalProjectRef}/issues`} replace />;
-  }
-
-  // Redirect bare /projects/:id to cached tab or default /issues
-  if (routeProjectRef && activeTab === null) {
-    let cachedTab: string | null = null;
-    if (project?.id) {
-      try { cachedTab = localStorage.getItem(`paperclip:project-tab:${project.id}`); } catch {}
-    }
-    if (cachedTab === "overview") {
-      return <Navigate to={`/projects/${canonicalProjectRef}/overview`} replace />;
-    }
-    if (cachedTab === "configuration") {
-      return <Navigate to={`/projects/${canonicalProjectRef}/configuration`} replace />;
-    }
-    if (cachedTab === "budget") {
-      return <Navigate to={`/projects/${canonicalProjectRef}/budget`} replace />;
-    }
-    if (cachedTab === "workspaces" && workspaceTabDecisionLoaded && showWorkspacesTab) {
-      return <Navigate to={`/projects/${canonicalProjectRef}/workspaces`} replace />;
-    }
-    if (cachedTab === "workspaces" && !workspaceTabDecisionLoaded) {
+  if (pluginTabFromSearch && !activePluginTab && !error) {
+    if (!pluginTabDecisionLoaded) {
       return <PageSkeleton variant="detail" />;
     }
-    if (isProjectPluginTab(cachedTab)) {
-      return <Navigate to={`/projects/${canonicalProjectRef}?tab=${encodeURIComponent(cachedTab)}`} replace />;
-    }
-    return <Navigate to={`/projects/${canonicalProjectRef}/issues`} replace />;
+    return <Navigate to={projectDetailHref(canonicalProjectRef, "tasks")} replace />;
   }
 
-  if (isLoading) return <PageSkeleton variant="detail" />;
-  if (error) return <p className="text-sm text-destructive">{error.message}</p>;
-  if (!project) return null;
+  if (activeView === "workspaces" && workspaceTabDecisionLoaded && !showWorkspacesTab) {
+    return <Navigate to={projectDetailHref(canonicalProjectRef, "tasks")} replace />;
+  }
 
-  const handleTabChange = (tab: ProjectTab) => {
-    // Cache the active tab per project
-    if (project?.id) {
-      try { localStorage.setItem(`paperclip:project-tab:${project.id}`, tab); } catch {}
-    }
-    if (isProjectPluginTab(tab)) {
-      navigate(`/projects/${canonicalProjectRef}?tab=${encodeURIComponent(tab)}`);
-      return;
-    }
-    if (tab === "overview") {
-      navigate(`/projects/${canonicalProjectRef}/overview`);
-    } else if (tab === "workspaces") {
-      navigate(`/projects/${canonicalProjectRef}/workspaces`);
-    } else if (tab === "budget") {
-      navigate(`/projects/${canonicalProjectRef}/budget`);
-    } else if (tab === "configuration") {
-      navigate(`/projects/${canonicalProjectRef}/configuration`);
-    } else {
-      navigate(`/projects/${canonicalProjectRef}/issues`);
-    }
-  };
+  if (isLoading || projectView.kind === "reconnecting") return <PageSkeleton variant="detail" />;
+  if (projectView.kind === "error") {
+    return <QueryErrorState size="page" error={error} action="load this project" onRetry={projectView.retry} retrying={projectView.isFetching} />;
+  }
+  if (!project) return null;
+  const showLeftProjectNotice =
+    classicWorkspace && projectMembershipState === "left" && !dismissedLeftProjectIds.has(project.id);
+  const projectMembershipPending =
+    membershipMutation.isPending &&
+    membershipMutation.variables?.resourceType === "project" &&
+    membershipMutation.variables.resourceId === project.id;
+  const projectStarred = isStarred(membershipsQuery.data, "project", project.id);
+  const projectStarPending = projectMembershipPending && membershipMutation.variables?.starred !== undefined;
+  const projectJoinLeavePending = projectMembershipPending && membershipMutation.variables?.starred === undefined;
 
   return (
     <div className="space-y-6">
-      <div className="flex items-start gap-3">
-        <div className="h-7 flex items-center">
-          <ColorPicker
-            currentColor={project.color ?? "#6366f1"}
-            onSelect={(color) => updateProject.mutate({ color })}
+      {showLeftProjectNotice ? (
+        <div className={`flex flex-wrap items-center gap-3 border ${uiStyle("border-yellow-300/35 bg-yellow-300/10 px-3 py-2 text-sm text-yellow-900 dark:text-yellow-100", "border-warning/30 bg-warning-surface px-3 py-2 text-sm text-warning")}`}>
+          <p className="min-w-0 flex-1">
+            You left this project. It no longer appears in your sidebar.
+          </p>
+          <MembershipAction
+            compact
+            state="left"
+            pending={projectJoinLeavePending}
+            pendingState={projectJoinLeavePending ? membershipMutation.variables?.state : null}
+            resourceName={project.name}
+            onJoin={() => membershipMutation.mutate({
+              resourceType: "project",
+              resourceId: project.id,
+              resourceName: project.name,
+              state: "joined",
+            })}
+            onLeave={() => membershipMutation.mutate({
+              resourceType: "project",
+              resourceId: project.id,
+              resourceName: project.name,
+              state: "left",
+            })}
           />
+          <button
+            type="button"
+            className={uiStyle("h-6 w-6 shrink-0 text-yellow-900/70 hover:text-yellow-900 dark:text-yellow-100/70 dark:hover:text-yellow-100", "h-6 w-6 shrink-0 text-warning hover:text-foreground")}
+            aria-label="Dismiss project membership notice"
+            onClick={() => setDismissedLeftProjectIds((current) => new Set(current).add(project.id))}
+          >
+            ×
+          </button>
         </div>
-        <div className="min-w-0 space-y-2">
-          <InlineEditor
-            value={project.name}
-            onSave={(name) => updateProject.mutate({ name })}
-            as="h2"
-            className="text-xl font-bold"
-          />
-          {project.pauseReason === "budget" ? (
-            <div className="inline-flex items-center gap-2 rounded-full border border-red-500/30 bg-red-500/10 px-3 py-1 text-[11px] font-medium uppercase tracking-[0.18em] text-red-200">
-              <span className="h-2 w-2 rounded-full bg-red-400" />
-              Paused by budget hard stop
+      ) : null}
+      {isSettingsView ? (
+        <div className={cn("space-y-3", activeView === "workspaces" || activeView === "plugin-operations" ? "max-w-4xl" : "max-w-2xl")}>
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-2.5">
+              {ActiveSettingsIcon ? (
+                <ActiveSettingsIcon className="h-5 w-5 shrink-0 text-muted-foreground" aria-hidden="true" />
+              ) : null}
+              <h1 className="truncate text-lg font-semibold text-foreground">{activeSettingsTitle}</h1>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              {classicWorkspace && (
+                <StarToggle
+                  size="button"
+                  starred={projectStarred}
+                  pending={projectStarPending}
+                  resourceName={project.name}
+                  onToggle={(next) => membershipMutation.mutate({
+                    resourceType: "project",
+                    resourceId: project.id,
+                    resourceName: project.name,
+                    starred: next,
+                  })}
+                />
+              )}
+              <Button variant="ghost" size="sm" className="md:hidden" asChild>
+                <Link to={projectDetailHref(canonicalProjectRef, "tasks")}>
+                  <ArrowLeft className="h-3.5 w-3.5 mr-1" aria-hidden="true" />
+                  Back to tasks
+                </Link>
+              </Button>
+            </div>
+          </div>
+          {project.pauseReason === "budget" || project.managedByPlugin ? (
+            <div className="flex flex-wrap items-center gap-2">
+              {project.pauseReason === "budget" ? (
+                <div className={`inline-flex items-center gap-2 rounded-full border ${uiStyle("border-red-500/30 bg-red-500/10 px-3 py-1 text-(length:--text-micro) font-medium uppercase tracking-(--tracking-caps) text-red-800 dark:text-red-200", "border-destructive/30 bg-danger-surface px-3 py-1 text-(length:--text-micro) font-medium uppercase tracking-(--tracking-caps) text-destructive")}`}>
+                  <span className={uiStyle("h-2 w-2 rounded-full bg-red-400", "h-2 w-2 rounded-full bg-destructive")} />
+                  Paused by budget hard stop
+                </div>
+              ) : null}
+              {project.managedByPlugin ? (
+                <div className="inline-flex items-center gap-2 rounded-full border border-border bg-muted px-3 py-1 text-(length:--text-micro) font-medium text-muted-foreground">
+                  <span className="h-2 w-2 rounded-full" style={{ backgroundColor: project.color ?? "var(--project-seed)" }} />
+                  Managed by {project.managedByPlugin.pluginDisplayName}
+                </div>
+              ) : null}
             </div>
           ) : null}
         </div>
-      </div>
-
-      <PluginSlotOutlet
-        slotTypes={["toolbarButton", "contextMenuItem"]}
-        entityType="project"
-        context={{
-          companyId: resolvedCompanyId ?? null,
-          companyPrefix: companyPrefix ?? null,
-          projectId: project.id,
-          projectRef: canonicalProjectRef,
-          entityId: project.id,
-          entityType: "project",
-        }}
-        className="flex flex-wrap gap-2"
-        itemClassName="inline-flex"
-        missingBehavior="placeholder"
-      />
-
-      <PluginLauncherOutlet
-        placementZones={["toolbarButton"]}
-        entityType="project"
-        context={{
-          companyId: resolvedCompanyId ?? null,
-          companyPrefix: companyPrefix ?? null,
-          projectId: project.id,
-          projectRef: canonicalProjectRef,
-          entityId: project.id,
-          entityType: "project",
-        }}
-        className="flex flex-wrap gap-2"
-        itemClassName="inline-flex"
-      />
-
-      <Tabs value={activeTab ?? "list"} onValueChange={(value) => handleTabChange(value as ProjectTab)}>
-        <PageTabBar
-          items={[
-            { value: "list", label: "Issues" },
-            { value: "overview", label: "Overview" },
-            ...(showWorkspacesTab ? [{ value: "workspaces", label: "Workspaces" }] : []),
-            { value: "configuration", label: "Configuration" },
-            { value: "budget", label: "Budget" },
-            ...pluginTabItems.map((item) => ({
-              value: item.value,
-              label: item.label,
-            })),
-          ]}
-          align="start"
-          value={activeTab ?? "list"}
-          onValueChange={(value) => handleTabChange(value as ProjectTab)}
-        />
-      </Tabs>
-
-      {activeTab === "overview" && (
-        <OverviewContent
-          project={project}
-          onUpdate={(data) => updateProject.mutate(data)}
-          imageUploadHandler={async (file) => {
-            const asset = await uploadImage.mutateAsync(file);
-            return asset.contentPath;
-          }}
-        />
-      )}
-
-      {activeTab === "list" && project?.id && resolvedCompanyId && (
-        <ProjectIssuesList projectId={project.id} companyId={resolvedCompanyId} />
-      )}
-
-      {activeTab === "workspaces" ? (
-        workspaceTabDecisionLoaded ? (
-          workspaceTabError ? (
-            <p className="text-sm text-destructive">{workspaceTabError.message}</p>
-          ) : (
-            <ProjectWorkspacesContent
-              companyId={resolvedCompanyId!}
-              projectId={project.id}
-              projectRef={canonicalProjectRef}
-              summaries={workspaceSummaries}
+      ) : (
+        <div className="flex items-start gap-3">
+          <div className="h-7 flex items-center">
+            <ProjectIconColorPicker
+              color={project.color ?? null}
+              icon={project.icon ?? null}
+              size="md"
+              onSelectIcon={(icon) => updateProject.mutate({ icon })}
+              onSelectColor={(color) => updateProject.mutate({ color })}
             />
-          )
-        ) : (
-          <p className="text-sm text-muted-foreground">Loading workspaces...</p>
-        )
+          </div>
+          <div className="min-w-0 space-y-2">
+            <InlineEditor
+              value={project.name}
+              onSave={(name) => updateProject.mutate({ name })}
+              as="h2"
+              className="text-xl font-bold"
+            />
+            {project.pauseReason === "budget" ? (
+              <div className={`inline-flex items-center gap-2 rounded-full border ${uiStyle("border-red-500/30 bg-red-500/10 px-3 py-1 text-(length:--text-micro) font-medium uppercase tracking-(--tracking-caps) text-red-800 dark:text-red-200", "border-destructive/30 bg-danger-surface px-3 py-1 text-(length:--text-micro) font-medium uppercase tracking-(--tracking-caps) text-destructive")}`}>
+                <span className={uiStyle("h-2 w-2 rounded-full bg-red-400", "h-2 w-2 rounded-full bg-destructive")} />
+                Paused by budget hard stop
+              </div>
+            ) : null}
+            {project.managedByPlugin ? (
+              <div className="inline-flex items-center gap-2 rounded-full border border-border bg-muted px-3 py-1 text-(length:--text-micro) font-medium text-muted-foreground">
+                <span className="h-2 w-2 rounded-full" style={{ backgroundColor: project.color ?? "var(--project-seed)" }} />
+                Managed by {project.managedByPlugin.pluginDisplayName}
+              </div>
+            ) : null}
+          </div>
+          <div className="ml-auto flex shrink-0 items-center gap-2">
+            {classicWorkspace && (
+              <StarToggle
+                size="button"
+                starred={projectStarred}
+                pending={projectStarPending}
+                resourceName={project.name}
+                onToggle={(next) => membershipMutation.mutate({
+                  resourceType: "project",
+                  resourceId: project.id,
+                  resourceName: project.name,
+                  starred: next,
+                })}
+              />
+            )}
+            <Button variant="ghost" size="icon-sm" asChild>
+              <Link
+                to={projectDetailHref(canonicalProjectRef, "general")}
+                aria-label="Project settings"
+                title="Project settings"
+                data-testid="project-settings-link"
+              >
+                <Settings className="h-4 w-4" aria-hidden="true" />
+              </Link>
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {!isSettingsView && (
+        <>
+          <PluginSlotOutlet
+            slotTypes={["toolbarButton", "contextMenuItem"]}
+            entityType="project"
+            context={{ companyId: resolvedCompanyId ?? null, companyPrefix: companyPrefix ?? null, projectId: project.id, projectRef: canonicalProjectRef, entityId: project.id, entityType: "project" }}
+            className="flex flex-wrap gap-2"
+            itemClassName="inline-flex"
+            missingBehavior="placeholder"
+          />
+          <PluginLauncherOutlet
+            placementZones={["toolbarButton"]}
+            entityType="project"
+            context={{ companyId: resolvedCompanyId ?? null, companyPrefix: companyPrefix ?? null, projectId: project.id, projectRef: canonicalProjectRef, entityId: project.id, entityType: "project" }}
+            className="flex flex-wrap gap-2"
+            itemClassName="inline-flex"
+          />
+        </>
+      )}
+
+      {activeView === "tasks" && project?.id && resolvedCompanyId && (
+        <ProjectIssuesList projectId={project.id} projectName={project.name} companyId={resolvedCompanyId} issuesQuery={projectIssuesQuery} />
+      )}
+
+      {activeView === "plugin-operations" && project?.id && resolvedCompanyId && project.managedByPlugin && (
+        <ProjectPluginOperationsList
+          projectId={project.id}
+          projectName={project.name}
+          companyId={resolvedCompanyId}
+          pluginKey={project.managedByPlugin.pluginKey}
+          issuesQuery={pluginOperationsIssuesQuery}
+        />
+      )}
+
+      {activeView === "workspaces" ? (
+        <div className="max-w-4xl">
+          {workspaceTabDecisionLoaded ? (
+            workspaceTabFailure ? (
+              <QueryErrorState
+                error={workspaceTabFailure.error}
+                action="load workspaces"
+                onRetry={workspaceTabFailure.retry}
+                retrying={workspaceTabFailure.isFetching}
+              />
+            ) : (
+              <ProjectWorkspacesContent
+                companyId={resolvedCompanyId!}
+                projectId={project.id}
+                projectRef={canonicalProjectRef}
+                summaries={workspaceSummaries}
+              />
+            )
+          ) : (
+            <p className="text-sm text-muted-foreground">Loading workspaces...</p>
+          )}
+        </div>
       ) : null}
 
-      {activeTab === "configuration" && (
-        <div className="max-w-4xl">
+      {(activeView === "general" || activeView === "repositories") && (
+        <div className="max-w-2xl">
           <ProjectProperties
             project={project}
+            section={activeView}
+            iconPicker={
+              activeView === "general" ? (
+                <ProjectIconColorPicker
+                  color={project.color ?? null}
+                  icon={project.icon ?? null}
+                  size="md"
+                  onSelectIcon={(icon) => updateProject.mutate({ icon })}
+                  onSelectColor={(color) => updateProject.mutate({ color })}
+                />
+              ) : undefined
+            }
             onUpdate={(data) => updateProject.mutate(data)}
             onFieldUpdate={updateProjectField}
             getFieldSaveState={(field) => fieldSaveStates[field] ?? "idle"}
@@ -686,8 +680,8 @@ export function ProjectDetail() {
         </div>
       )}
 
-      {activeTab === "budget" && resolvedCompanyId ? (
-        <div className="max-w-3xl">
+      {activeView === "budget" && resolvedCompanyId ? (
+        <div className="max-w-2xl">
           <BudgetPolicyCard
             summary={projectBudgetSummary}
             variant="plain"

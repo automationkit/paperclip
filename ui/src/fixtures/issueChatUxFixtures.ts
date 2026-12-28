@@ -43,17 +43,21 @@ function createAgent(
 }
 
 function createComment(overrides: Partial<IssueChatComment>): IssueChatComment {
-  return {
+  const merged: IssueChatComment = {
     id: "comment-default",
     companyId: "company-ux",
     issueId: "issue-ux",
+    authorType: overrides.authorAgentId ? "agent" : "user",
     authorAgentId: null,
     authorUserId: "user-1",
     body: "",
+    presentation: null,
+    metadata: null,
     createdAt: new Date("2026-04-06T12:00:00.000Z"),
     updatedAt: new Date("2026-04-06T12:00:00.000Z"),
     ...overrides,
   };
+  return merged;
 }
 
 const primaryAgent = createAgent("agent-1", "CodexCoder", "code", "codexcoder");
@@ -81,7 +85,7 @@ export const issueChatUxMentions: MentionOption[] = [
   },
   {
     id: "mention-project-1",
-    name: "Paperclip Board UI",
+    name: "Paperclip UI",
     kind: "project",
     projectId: "project-1",
     projectColor: "#0f766e",
@@ -101,8 +105,8 @@ export const issueChatUxReassignOptions: InlineEntityOption[] = [
   },
   {
     id: "user:user-1",
-    label: "Board",
-    searchText: "board user",
+    label: "User",
+    searchText: "user",
   },
 ];
 
